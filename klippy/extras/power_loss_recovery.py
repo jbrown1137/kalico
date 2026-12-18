@@ -105,6 +105,30 @@ def _position(payload):
 def _klog(msg, *args, level=logging.info):
     level("power_loss_recovery: " + msg, *args)
 
+
+# FENIX_K2BASE_20261218: the plain K2 has no chamber heater. Only extruder and
+# heater_bed must exist; a missing optional heater reads as target 0 instead of
+# failing every recovery capture.
+_REQUIRED_HEATERS = ("extruder", "heater_bed")
+
+
+def _heater_target(heaters, name, eventtime):
+    try:
+        heater = heaters.lookup_heater(name)
+    except Exception:
+        if name in _REQUIRED_HEATERS:
+            raise
+        return 0.0
+    return float(heater.get_status(eventtime)["target"])
+
+
+def _has_heater(printer, name):
+    try:
+        printer.lookup_object("heaters").lookup_heater(name)
+        return True
+    except Exception:
+        return False
+
 class AtomicSnapshotStore:
     """Owns durable contexts, the A/B journal, and emergency checkpoint."""
 
@@ -1505,8 +1529,7 @@ class PowerLossRecovery:
             },
             "z_frame": copy.deepcopy(frame),
             "mesh": context_state["mesh"],
-            "heaters": {name: float(heaters.lookup_heater(name).get_status(
-                eventtime)["target"])
+            "heaters": {name: _heater_target(heaters, name, eventtime)
                 for name in ("extruder", "heater_bed", "chamber_heater")},
             "fans": {"part": self.fans["part"], "aux": self.fans["aux"],
                      "chamber_target": float(chamber.target_temp),
@@ -1674,7 +1697,7 @@ class PowerLossRecovery:
             "SET_TEMPERATURE_FAN_MANUAL_SPEED"
             " TEMPERATURE_FAN=chamber_exhaust_fans SPEED=0",
             "M140 S%.3f" % heaters["heater_bed"],
-            "M141 S%.3f" % heaters["chamber_heater"],
+            "M141 S%.3f" % heaters.get("chamber_heater", 0.0),
             "M104 S%.3f" % min(heaters["extruder"], self.nozzle_standby),
         ):
             self._run(command)
@@ -1697,7 +1720,8 @@ class PowerLossRecovery:
         self.gcode_move.reset_last_position()
         if heaters["heater_bed"] > 0.0:
             self._run("M190 S%.3f" % heaters["heater_bed"])
-        if heaters["chamber_heater"] > 40.0:
+        if (heaters.get("chamber_heater", 0.0) > 40.0
+                and _has_heater(self.printer, "chamber_heater")):
             objects = self.printer.lookup_object("heaters")
             objects.set_temperature(
                 objects.lookup_heater("chamber_heater"),
