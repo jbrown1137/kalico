@@ -589,6 +589,9 @@ class Box:
         self.cut_velocity = config.getfloat(
             "cut_velocity", 30000.0, above=0.0)
         self.cut_accel = config.getfloat("cut_accel", 7500.0, above=0.0)
+        # FENIX_DOUBLESLAM_20261217 (VIKI): extra full-speed strokes before the checked stroke.
+        # PPA-CF needs a second hit to sever reliably (proven on K2-1 stock: slam x2).
+        self.fenix_extra_cut_strokes = config.getint("fenix_extra_cut_strokes", 0, minval=0, maxval=3)
         self.retract_velocity = config.getfloat(
             "retract_velocity", 3000.0, above=0.0)
         self.external_feed_velocity = config.getfloat(
@@ -1723,6 +1726,7 @@ class Box:
                     driver = self.drivers[address]
                 self._set_tracking(
                     driver, address, None, "disable CFS tracking")
+                self._fenix_set_slot(driver)  # FENIX_CFS2_20261217
                 self._require_reply(
                     driver.unload_buffer(timeout=BUFFER_RETRACT_TIMEOUT),
                     "buffer retract")
@@ -2762,6 +2766,12 @@ class Box:
             raise BoxError("Cut sensor is not in standby")
 
         self._info(self.gcode, "Cutting filament")
+        for _extra in range(self.fenix_extra_cut_strokes):  # FENIX_DOUBLESLAM_20261217
+            zone.service_move(x=self.cut_x, velocity=self.cut_velocity)
+            toolhead.wait_moves()
+            zone.service_move(x=self.pre_cut_x, velocity=self.travel_velocity)
+            toolhead.wait_moves()
+            self._wait_cut_return(1.0)
         returned = False
         for attempt in range(3):
             if attempt:
@@ -4182,6 +4192,17 @@ class Box:
                         motors = self._stalled_motors(address, driver)
                         stall_detail = box_protocol.motor_stall_detail(
                             address, motors)
+                    # FENIX_HUBRETRY_20261217 (VIKI): stock retries the CFS 2 path retract several
+                    # times; retry once on a hub photo-eye timeout instead of failing the unload.
+                    hub_timeout = (
+                        path_reply is not None and path_reply.status
+                        == box_protocol.STATUS_UNLOAD_HUB_PE_TIMEOUT)
+                    if hub_timeout and not attempt:
+                        self._info(self.gcode,
+                                   "FENIX: hub still detects filament; retrying the CFS pull once")
+                        self._set_tracking(
+                            driver, address, None, "disable CFS tracking for hub retry")
+                        continue
                     if not stalled or attempt:
                         break
                     if not self.filament_retry_motion(
@@ -4274,9 +4295,22 @@ class Box:
                     "RESTORE_GCODE_STATE NAME=_box_retract_cut MOVE=0")
 
     def _buffer_retract(self, driver, context):
+        self._fenix_set_slot(driver)  # FENIX_CFS2_20261217
         self._require_reply(
             driver.unload_buffer(timeout=BUFFER_RETRACT_TIMEOUT),
             "buffer retract (%s)" % context)
+
+    def _fenix_set_slot(self, driver):
+        # FENIX_CFS2_20261217 (VIKI): give the driver the loaded slot so the CFS 2 buffer
+        # retract carries a real slot mask (it rejects mask 0).
+        try:
+            slot = self.read_live_state().loaded_slot
+            if slot is not None and self.is_physical_slot(slot):
+                d, _a, local = self._driver_for_slot(slot)
+                if d is driver:
+                    driver.fenix_slot = local
+        except Exception:
+            logging.exception("FENIX_CFS2 set slot")
 
     def activate_tracking(self, slot):
         driver, address, local = self._driver_for_slot(slot)
