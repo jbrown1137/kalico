@@ -93,7 +93,7 @@ LOAD_STAGE_STATUSES = {
     7: QUERY_STATUSES | frozenset((STATUS_STAGE7_NO_MOTION,)),
 }
 LOAD_STAGE_PAYLOAD_LENGTHS = {
-    0: (1,), 4: (0,), 5: (4,), 6: (0,), 7: (0,),
+    0: (0, 1), 4: (0,), 5: (4,), 6: (0,), 7: (0,),  # FENIX_CFS2_20261217: CFS 2 stage-0 reply has no payload byte
 }
 LOAD_STAGE_STATUS_PAYLOAD_LENGTHS = {
     0: {
@@ -496,7 +496,10 @@ def decode_box_state(frame, address):
             _protocol_error("slot-event response has an unknown event code", reply)
         values = empty
         events = tuple(reply.payload)
-    elif len(reply.payload) == 6:
+    elif len(reply.payload) in (6, 13):
+        # FENIX_CFS2_20261217 (VIKI): CFS 2 sends the same first 6 bytes plus 7 dryer bytes:
+        # [6] flags (bit0 AC, bit2 left fan, bit3 right fan), [7] temp_left, [8] hum_left,
+        # [9] fault_left, [10] temp_right, [11] hum_right, [12] fault_right. Decoded from stock logs.
         state = reply.payload[3]
         if state not in range(6):
             _protocol_error("unknown box-state value", reply)
@@ -617,7 +620,8 @@ def decode_auto_reply(frame, command, expected_address, expected_uniid=None):
     if reply.status != STATUS_OK or len(reply.payload) != 14:
         _protocol_error("auto-address response has invalid outer status or shape", reply)
     device_type, mode = reply.payload[:2]
-    if device_type != 1:
+    # FENIX_CFS2_20261217 (VIKI): CFS 2 / CFS-Pro answers device type 0x0A.
+    if device_type not in (1, 0x0A):
         _protocol_error("auto-address response device type is not CFS", reply)
     if mode not in (MODE_APP, MODE_LOADER):
         _protocol_error("auto-address response mode is invalid", reply)
@@ -652,6 +656,7 @@ class BoxDriver:
         return frame
 
     def load_stage(self, slot, stage, timeout=DEFAULT_TIMEOUT):
+        self.fenix_slot = slot  # FENIX_CFS2_20261217
         if stage not in LOAD_STAGE_STATUSES:
             raise ValueError("supported load stages are 0, 4, 5, 6, and 7")
         argument = 3 if stage == 7 else 0
@@ -667,16 +672,22 @@ class BoxDriver:
             yield BoxDriver(transport, self.address, self.on_bad_crc)
 
     def unload_buffer(self, timeout=DEFAULT_TIMEOUT):
-        frame = self._exchange(CMD_UNLOAD, (0, 0), timeout)
+        # FENIX_CFS2_20261217 (VIKI): the CFS 2 rejects a buffer retract with slot mask 0
+        # (INVALID_PARAM). Stock firmware sends the active slot mask: 0x11 [mask][00].
+        mask = _slot_mask(self.fenix_slot) if getattr(self, "fenix_slot", None) is not None else 0
+        frame = self._exchange(CMD_UNLOAD, (mask, 0), timeout)
         return None if not frame else decode_unload_reply(
             frame, self.address, 0)
 
     def unload_path(self, slot, timeout=DEFAULT_TIMEOUT):
+        self.fenix_slot = slot  # FENIX_CFS2_20261217
         frame = self._exchange(CMD_UNLOAD, (_slot_mask(slot), 1), timeout)
         return None if not frame else decode_unload_reply(
             frame, self.address, 1)
 
     def set_tracking(self, slot, timeout=DEFAULT_TIMEOUT):
+        if slot is not None:
+            self.fenix_slot = slot  # FENIX_CFS2_20261217
         payload = (0, 1) if slot is None else (_slot_mask(slot), 0)
         frame = self._exchange(CMD_TRACKING, payload, timeout)
         if not frame:
