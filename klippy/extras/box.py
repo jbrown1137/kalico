@@ -3755,6 +3755,14 @@ class Box:
             return
         if status == box_protocol.STATUS_BAD_CRC:
             return  # Counted by the driver for every reply.
+        if (status == box_protocol.STATUS_ODOMETER_STALLED
+                and reply.box_state == box_protocol.BOX_STATE_PRINT):
+            # FENIX_ODO_PRINT_20261221: after-load odometer note while the
+            # box is already feeding. Real feed trouble shows as 0x51/0x52
+            # or the encoder clog check, so this is logged, never a pause.
+            _klog("box %d reported ODOMETER_STALLED in print state",
+                  address, level=logging.debug)
+            return
 
         tracking_owner = self.tracking_owner
         tracking_owned = (

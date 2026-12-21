@@ -506,7 +506,12 @@ def decode_box_state(frame, address):
         if reply.payload[4] & 0xF0 or reply.payload[5] & 0xF0:
             _protocol_error("slot mask has bits outside the four firmware slots", reply)
         if state == BOX_STATE_PRINT:
-            if reply.status not in (STATUS_OK, STATUS_RUNOUT):
+            # FENIX_ODO_PRINT_20261221 (VIKI): a CFS 2 keeps reporting
+            # ODOMETER_STALLED in print state for ~10 s after a load whose
+            # final nudge stalled although the printhead sensor already
+            # confirmed filament. Rejecting it dropped the whole poll.
+            if reply.status not in (STATUS_OK, STATUS_RUNOUT,
+                                    STATUS_ODOMETER_STALLED):
                 _protocol_error("print-state response has an invalid status", reply)
         elif state != BOX_STATE_ERROR and reply.status != STATUS_OK:
             _protocol_error("non-error box state has a nonzero status", reply)
