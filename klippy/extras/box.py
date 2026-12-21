@@ -53,6 +53,12 @@ DEFAULT_MATERIALS = {
 
 POLL_START_DELAY = 5.0
 ACTIVE_POLL = 1.0
+# FENIX_REFILL_RETRY_20261221 (VIKI): a BUFFER_REFILL_NO_MOTION while printing
+# is re-armed in place (the same buffer validation the RESUME retry runs)
+# instead of pausing. No count limit: it pauses only when the filament has
+# not really moved since the last re-arm (CFS encoder below this many mm),
+# or when the re-arm itself fails.
+REFILL_RETRY_MIN_PROGRESS_MM = 50.0
 IDLE_POLL = 5.0
 TOPOLOGY_POLL = 15.0
 RFID_REFRESH = 30.0
@@ -664,6 +670,13 @@ class Box:
         self.clog_event_count = 0
         self.clog_baseline = None
         self.last_clog = {"extruder_mm": None, "encoder_mm": None}
+        # FENIX_REFILL_RETRY_20261221
+        self.refill_retry_pending = None   # (address, slot) to re-arm
+        self.refill_retry_busy = False
+        self.refill_retry_count = 0
+        self.refill_retry_print = None     # print_start_time it counts for
+        self.refill_progress_mm = None     # encoder mm since last re-arm
+        self.refill_encoder_prev = None
 
         pins = self.printer.lookup_object("pins")
         pins.allow_multi_use_pin("nozzle_mcu:PB9")
@@ -3562,6 +3575,9 @@ class Box:
             if snap.filament_detected and self.tail_slot is not None:
                 self._contained("tail budget", self.tail_budget)
         self._contained("clog check", self._poll_clog, eventtime, snap)
+        self._contained("refill progress", self._track_refill_progress, snap)
+        if self.refill_retry_pending is not None:
+            self._contained("refill retry", self._run_refill_retry)
         if eventtime - self.last_rfid_refresh >= RFID_REFRESH:
             self.last_rfid_refresh = eventtime
             self._contained("rfid refresh", self._refresh_rfid_remaining)
@@ -3784,6 +3800,10 @@ class Box:
             self.fault_episodes[address] = key
             return
 
+        if (status == box_protocol.STATUS_BUFFER_REFILL_NO_MOTION
+                and self._refill_retry_wanted(address, path_owned)):
+            return
+
         fatal = path_owned
         key = self._fault_key(
             status, "fatal" if fatal else "advisory")
@@ -3842,6 +3862,88 @@ class Box:
             self.crc_warned.add(address)
             self._warn(box_protocol.status_line(
                 address, box_protocol.STATUS_BAD_CRC))
+
+    # FENIX_REFILL_RETRY_20261221 ------------------------------------------
+    def _track_refill_progress(self, snap):
+        value = snap.encoder_mm
+        if value is None or not snap.tracking:
+            return
+        prev = self.refill_encoder_prev
+        self.refill_encoder_prev = value
+        if prev is None or self.refill_progress_mm is None:
+            return
+        step = value - prev
+        if step > 0:
+            self.refill_progress_mm += step
+
+    def _refill_retry_wanted(self, address, path_owned):
+        """True when this 0x52 is handled by an in-place re-arm."""
+        if self.refill_retry_busy:
+            return True  # our own re-arm is reading state; it decides
+        stats = self.printer.lookup_object("print_stats")
+        owner = self.tracking_owner
+        if (stats.state != "printing" or not path_owned or owner is None
+                or owner.address != address or self.runout_active
+                or self.change_engine.pending is not None
+                or self.change_engine.resume_recovery is not None
+                or self.refill_retry_pending is not None):
+            return False
+        if self.refill_retry_print != stats.print_start_time:
+            self.refill_retry_print = stats.print_start_time
+            self.refill_retry_count = 0
+            self.refill_progress_mm = None
+        progress = self.refill_progress_mm
+        if progress is not None and progress < REFILL_RETRY_MIN_PROGRESS_MM:
+            _klog("box %d BUFFER_REFILL_NO_MOTION again after only %.1fmm "
+                  "of filament since the last re-arm: pausing", address,
+                  progress, level=logging.warning)
+            return False
+        self.refill_retry_pending = (address, owner.slot)
+        _klog("box %d BUFFER_REFILL_NO_MOTION while printing: re-arming in "
+              "place (progress since last re-arm %s mm)", address,
+              "n/a" if progress is None else "%.1f" % progress,
+              level=logging.warning)
+        return True
+
+    def _run_refill_retry(self):
+        address, slot = self.refill_retry_pending
+        self.refill_retry_busy = True
+        try:
+            stats = self.printer.lookup_object("print_stats")
+            owner = self.tracking_owner
+            if (stats.state != "printing" or owner is None
+                    or (owner.address, owner.slot) != (address, slot)
+                    or self.change_engine.pending is not None):
+                raise BoxError("print or path changed before the re-arm")
+            driver, drv_address, local = self._driver_for_slot(slot)
+            generation = self.fault_generation
+            with self._operation():
+                self._recover_loaded_path(
+                    slot, driver, drv_address, local, generation)
+        except Exception as exc:
+            self.refill_retry_busy = False
+            self.refill_retry_pending = None
+            _klog("box %d refill re-arm failed: %s", address, exc,
+                  level=logging.warning)
+            detail = box_protocol.status_line(
+                address, box_protocol.STATUS_BUFFER_REFILL_NO_MOTION)
+            if self._latch_fatal_fault(
+                    address, box_protocol.STATUS_BUFFER_REFILL_NO_MOTION,
+                    detail):
+                if self.change_engine.resume_recovery is not None:
+                    detail = self.change_engine.recovery_notice()
+                self._warn(detail)
+            return
+        self.refill_retry_busy = False
+        self.refill_retry_pending = None
+        self.refill_retry_count += 1
+        self.refill_progress_mm = 0.0
+        self.refill_encoder_prev = None
+        _klog("box %d refill re-armed in place (%d this print)", address,
+              self.refill_retry_count)
+        self._info(self.gcode, "%s refill hiccup: re-armed, printing on "
+                   "(%d this print)" % (self.slot_label(slot),
+                                        self.refill_retry_count))
 
     def _check_clog(self, eventtime, snap):
         if snap.encoder_mm is None:
