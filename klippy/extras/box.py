@@ -4079,8 +4079,19 @@ class Box:
             load_encoder_start = self._optional_encoder(driver)
             path_total = self.path_length(address)
             self.change_engine.op_progress(0.0, path_total)
-            self._require_reply(
-                driver.load_stage(local, 0, timeout=45.0), "load stage 0")
+            # FENIX_BUSY_RETRY_20261221 (VIKI): right after an unload the CFS 2
+            # can answer BUSY while it finishes its own retract. Wait and
+            # ask again instead of failing the load (PRO-3 swap 2026-12-19).
+            stage0 = driver.load_stage(local, 0, timeout=45.0)
+            busy_deadline = self.reactor.monotonic() + 30.0
+            while (stage0 is not None
+                   and stage0.status == box_protocol.STATUS_BUSY
+                   and self.reactor.monotonic() < busy_deadline):
+                _klog("box %d busy at load stage 0; retrying", address)
+                self.check_operation_abort(fault_generation)
+                self.reactor.pause(self.reactor.monotonic() + 2.0)
+                stage0 = driver.load_stage(local, 0, timeout=45.0)
+            self._require_reply(stage0, "load stage 0")
             self.check_operation_abort(fault_generation)
 
             with driver.load_session() as load_driver:
