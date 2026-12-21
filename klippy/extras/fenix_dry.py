@@ -100,6 +100,9 @@ class FenixDry:
         self.gcode.register_command('FENIX_DRYER', self.cmd_dryer,
                                     desc="CFS 2 dry-then-hold routine: "
                                          "ACTION=START|HOLD|STOP|STATUS [SIDE=1|2]")
+        # FENIX_CFS_VERSION_20261221 (VIKI): read-only firmware/serial query.
+        self.gcode.register_command('FENIX_CFS_VERSION', self.cmd_version,
+                                    desc="Read CFS firmware version (0x14, 0xF0)")
         self.printer.register_event_handler('klippy:ready', self._on_ready)
         self.timer = None
 
@@ -281,6 +284,34 @@ class FenixDry:
         if not ok:
             raise gcmd.error(msg)
         gcmd.respond_info(msg)
+
+    def cmd_version(self, gcmd):
+        """FENIX_CFS_VERSION [ADDR=n]: stock sends 0x14 at every connect;
+        0xF0 is read-only. Neither changes box state."""
+        box = self.printer.lookup_object('box', None)
+        drivers = getattr(box, 'drivers', {}) if box else {}
+        want = gcmd.get_int('ADDR', 0, minval=0, maxval=4)
+        addrs = [want] if want else sorted(drivers)
+        if self.printer.lookup_object('print_stats').state == 'printing':
+            raise gcmd.error("FENIX_CFS_VERSION: not while printing")
+        for addr in addrs:
+            drv = drivers.get(addr)
+            if drv is None:
+                gcmd.respond_info("box %d: not online" % addr)
+                continue
+            out = []
+            for cmd, payload in ((0x14, ()), (0xF0, (0,))):
+                try:
+                    frame = drv._exchange(cmd, payload, 2.0)
+                except Exception as exc:
+                    out.append("0x%02x error %s" % (cmd, exc))
+                    continue
+                frame = bytes(frame or b"")
+                body = frame[5:-1] if len(frame) > 6 else b""
+                text = ''.join(chr(c) if 32 <= c < 127 else '.' for c in body)
+                out.append("0x%02x %r raw=%s" % (cmd, text, frame.hex()))
+                logging.info("FENIX_CFS_VERSION addr=%d %s", addr, out[-1])
+            gcmd.respond_info("box %d: %s" % (addr, " | ".join(out)))
 
     def cmd_status(self, gcmd):
         addr = gcmd.get_int('ADDR', 1, minval=1, maxval=4)
