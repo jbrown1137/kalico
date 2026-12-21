@@ -49,7 +49,12 @@ DEFAULT_MATERIALS = {
     "ASA": {"target_temp": 245},
     "PLA": {"target_temp": 220},
     "PETG": {"target_temp": 245},
+    # FENIX_PPACF_TEMP_20261221 (VIKI): farm material. Without it a PPA-CF slot
+    # loaded and primed at default_temp 220 (PRO-4 RESUME, 2026-12-18).
+    "PPA-CF": {"target_temp": 305},
 }
+# Added to an existing store when missing; a value already set is kept.
+FENIX_SEED_MATERIALS = ("PPA-CF",)
 
 POLL_START_DELAY = 5.0
 ACTIVE_POLL = 1.0
@@ -340,6 +345,8 @@ class BoxStore:
             if not isinstance(value, dict):
                 raise BoxError("%s.%s must be an object" % (self.path, name))
         sections["materials"] = self._materials(sections["materials"])
+        for name in FENIX_SEED_MATERIALS:
+            sections["materials"].setdefault(name, dict(DEFAULT_MATERIALS[name]))
         sections["rfid_mappings"] = self._rfid_mappings(
             sections["rfid_mappings"])
         sections["addresses"] = self._addresses(sections["addresses"])
