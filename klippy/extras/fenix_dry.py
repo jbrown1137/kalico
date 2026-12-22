@@ -81,6 +81,11 @@ class FenixDry:
         self.failsafe_margin = config.getint('failsafe_margin_minutes', 60, minval=5, maxval=600)
         self.check_seconds = config.getfloat('check_seconds', 60., minval=10.)
         self.sides = [int(s) for s in config.get('sides', '1,2').split(',') if s.strip()]
+        # FENIX_DRY_AUTOSIDE_20261222 (VIKI): a side dries only while one of its
+        # slots holds a spool (side 1 = slots A+B, side 2 = C+D). A spool put
+        # in an idle side starts DRY then HOLD; an emptied side switches off.
+        # FENIX_DRYER ACTION=STOP keeps that side off until it is emptied.
+        self.auto_sides = config.getboolean('auto_sides', True)
         if self.boost_humidity <= self.hold_humidity:
             raise config.error("fenix_dry: boost_humidity must be above hold_humidity")
         data_dir = os.path.expanduser('~/printer_data')
@@ -191,7 +196,38 @@ class FenixDry:
             logging.exception("fenix_dry: routine error")
         return eventtime + self.check_seconds
 
+    def _side_spooled(self, side):
+        """True/False from the box's slot presence; None when unknown."""
+        box = self._box()
+        snap = getattr(box, 'snapshot', None) if box else None
+        mask = getattr(snap, 'slot_mask', None) if snap else None
+        if mask is None or not getattr(snap, 'data_ready', False):
+            return None
+        local = (mask >> ((self.addr - 1) * 4)) & 0x0F
+        bits = 0x03 if side == 1 else 0x0C
+        return bool(local & bits)
+
+    def _auto_sides(self):
+        for side in self.sides:
+            spooled = self._side_spooled(side)
+            if spooled is None:
+                continue
+            st = self._side(side)
+            phase = st.get('phase')
+            if not spooled:
+                st['manual_off'] = False
+                if phase in ('dry', 'hold', 'boost'):
+                    self._set_phase(side, 'off', "no spool in this side")
+                    self._safe_off(side)
+            elif phase in (None, 'off') and not st.get('manual_off'):
+                self._set_phase(side, 'dry', "spool present")
+                self._apply(side)
+
     def _run_routine(self):
+        if self.auto_sides:
+            box = self._box()
+            if box is None or not getattr(box, 'operation_depth', 0):
+                self._auto_sides()
         active = [s for s, st in self.sides_state.items()
                   if st.get('phase') in ('dry', 'hold', 'boost')]
         if not active:
@@ -339,6 +375,7 @@ class FenixDry:
                 self._side(s)['error'] = None
         if action == 'START':
             for s in sides:
+                self._side(s)['manual_off'] = False
                 self._set_phase(s, 'dry', "START")
                 self._apply(s)
         elif action == 'HOLD':
@@ -347,7 +384,9 @@ class FenixDry:
                 self._apply(s)
         elif action == 'STOP':
             for s in sides:
+                self._side(s)['manual_off'] = True
                 self._set_phase(s, 'off', "STOP")
+                self._save_state()
                 ok, msg = self._send(self.addr, s, 0, 0, 0)
                 if not ok:
                     raise self.printer.command_error(msg)
