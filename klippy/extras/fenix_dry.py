@@ -71,7 +71,7 @@ class FenixDry:
         self.addr = config.getint('box_address', 1, minval=1, maxval=4)
         self.dry_temp = config.getint('dry_temp', 85, minval=40, maxval=85)
         self.hold_temp = config.getint('hold_temp', 55, minval=40, maxval=85)
-        self.dry_hours = config.getfloat('dry_hours', 10., minval=0.5, maxval=48.)
+        self.dry_hours = config.getfloat('dry_hours', 10., minval=0.5, maxval=96.)
         self.min_dry_hours = config.getfloat('min_dry_hours', 4., minval=0., maxval=48.)
         self.dry_settle_minutes = config.getint('dry_settle_minutes', 60, minval=0)
         self.hold_humidity = config.getint('hold_humidity', 15, minval=1, maxval=99)
@@ -271,6 +271,22 @@ class FenixDry:
                 if (now - st['since'] >= self.boost_min_minutes * 60
                         and hum <= self.hold_humidity):
                     self._set_phase(side, 'hold', "humidity back to %d%%" % hum)
+            # FENIX_DRY_SELFHEAL_20261222 (VIKI): a CFS 2 load/unload can switch
+            # its dryer off while ours still says on (PRO-3 12/22: fans off,
+            # 43 C during HOLD 55). Fan off and 10 C under target on three
+            # checks in a row -> send the command again now.
+            target = self._target(st['phase'])
+            fan_on = st_raw.get('fan_' + key)
+            if not fan_on and st_raw['temp_' + key] < target - 10:
+                st['cold_checks'] = st.get('cold_checks', 0) + 1
+            else:
+                st['cold_checks'] = 0
+            if st['cold_checks'] >= 3:
+                logging.info("fenix_dry: side %d dryer found off (%d C, target %d); resending",
+                             side, st_raw['temp_' + key], target)
+                st['cold_checks'] = 0
+                st['sent_at'] = 0.
+                st['sent'] = None
             self._apply(side)
 
     def _target(self, phase):
@@ -360,6 +376,15 @@ class FenixDry:
     def cmd_dryer(self, gcmd):
         action = gcmd.get('ACTION', 'STATUS').upper()
         side_arg = gcmd.get_int('SIDE', 0, minval=0, maxval=2)
+        if action == 'SET':
+            # FENIX_DRY_SET_20261222: change thresholds without a restart
+            # (until the next restart; overrides.cfg holds the lasting values).
+            self.hold_humidity = gcmd.get_int('HOLD_HUMIDITY', self.hold_humidity, minval=1, maxval=99)
+            self.boost_humidity = gcmd.get_int('BOOST_HUMIDITY', self.boost_humidity, minval=1, maxval=99)
+            self.dry_hours = gcmd.get_float('DRY_HOURS', self.dry_hours, minval=0.5, maxval=96.)
+            self.min_dry_hours = gcmd.get_float('MIN_DRY_HOURS', self.min_dry_hours, minval=0., maxval=96.)
+            self.dry_temp = gcmd.get_int('DRY_TEMP', self.dry_temp, minval=40, maxval=85)
+            self.hold_temp = gcmd.get_int('HOLD_TEMP', self.hold_temp, minval=40, maxval=85)
         sides = [side_arg] if side_arg else list(self.sides)
         try:
             self._dryer_action(action, sides)
@@ -390,9 +415,11 @@ class FenixDry:
                 ok, msg = self._send(self.addr, s, 0, 0, 0)
                 if not ok:
                     raise self.printer.command_error(msg)
+        elif action == 'SET':
+            pass  # handled in cmd_dryer
         elif action != 'STATUS':
             raise self.printer.command_error(
-                "FENIX_DRYER: ACTION must be START, HOLD, STOP or STATUS")
+                "FENIX_DRYER: ACTION must be START, HOLD, STOP, SET or STATUS")
 
     def _report(self, gcmd, sides):
         raw = self._cached(self.addr)
