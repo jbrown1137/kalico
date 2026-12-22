@@ -1130,6 +1130,16 @@ class BoxChangeEngine:
                 operation.stop("failed", message)
             self.gcode.run_script_from_command("M104 S140")
             raise gcmd.error("[BOX]: " + message)
+        # FENIX_RESUME_TRACK_20261222 (VIKI): a spool changed while paused
+        # left the CFS not feeding after RESUME (PRO-4 2026-12-22). The print
+        # goes back from here, so the loaded slot must be feeding.
+        if self.box.is_physical_slot(slot):
+            try:
+                live = self.box.read_live_state(include_topology=False)
+            except Exception:
+                live = None
+            if live is None or not live.tracking:
+                self.box.activate_tracking(slot)
         self._op_end()
         self.resume_check(gcmd)
 

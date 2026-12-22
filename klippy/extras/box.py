@@ -679,6 +679,9 @@ class Box:
         self.last_clog = {"extruder_mm": None, "encoder_mm": None}
         # FENIX_REFILL_RETRY_20261221
         self.refill_retry_pending = None   # (address, slot) to re-arm
+        # FENIX_TRACK_WATCHDOG_20261222: polls in a row the loaded path sat
+        # with CFS feeding off while printing.
+        self.tracking_off_polls = 0
         self.refill_retry_busy = False
         self.refill_retry_count = 0
         self.refill_retry_print = None     # print_start_time it counts for
@@ -3585,6 +3588,7 @@ class Box:
         self._contained("refill progress", self._track_refill_progress, snap)
         if self.refill_retry_pending is not None:
             self._contained("refill retry", self._run_refill_retry)
+        self._contained("tracking watchdog", self._tracking_watchdog, snap)
         if eventtime - self.last_rfid_refresh >= RFID_REFRESH:
             self.last_rfid_refresh = eventtime
             self._contained("rfid refresh", self._refresh_rfid_remaining)
@@ -3877,6 +3881,38 @@ class Box:
             self.crc_warned.add(address)
             self._warn(box_protocol.status_line(
                 address, box_protocol.STATUS_BAD_CRC))
+
+    # FENIX_TRACK_WATCHDOG_20261222 ----------------------------------------
+    def _tracking_watchdog(self, snap):
+        """Printing from a loaded CFS slot with the CFS idle means nothing
+        refills the buffer (seen after a spool swap done while paused,
+        PRO-4 2026-12-22). Re-enable feeding after 5 idle polls."""
+        stats = self.printer.lookup_object("print_stats")
+        slot = snap.loaded_slot
+        idle = (stats.state == "printing"
+                and not snap.tracking
+                and snap.filament_detected
+                and snap.state_code == box_protocol.BOX_STATE_IDLE
+                and snap.conflict is None
+                and self.is_physical_slot(slot)
+                and not self.runout_active
+                and self.tail_slot is None
+                and self.change_engine.pending is None
+                and self.change_engine.resume_recovery is None
+                and self.refill_retry_pending is None)
+        if not idle:
+            self.tracking_off_polls = 0
+            return
+        self.tracking_off_polls += 1
+        if self.tracking_off_polls < 5:
+            return
+        self.tracking_off_polls = 0
+        _klog("CFS idle while printing from %s: enabling feeding",
+              self.slot_label(slot), level=logging.warning)
+        with self._operation():
+            self.activate_tracking(slot)
+        self._info(self.gcode, "%s: CFS feeding was off while printing; "
+                   "turned back on" % self.slot_label(slot))
 
     # FENIX_REFILL_RETRY_20261221 ------------------------------------------
     def _track_refill_progress(self, snap):
