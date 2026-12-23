@@ -70,7 +70,10 @@ class MotorCutCalibrationHelper:
         toolhead = self.printer.lookup_object("toolhead")
         zone = self.printer.lookup_object("extended_zone_transform")
         configfile = self.printer.lookup_object("configfile")
-        probe_min_x = min(float(cfg["check_cut_pos_x_min"]), CUT_CAL_POSITION_MIN_X)
+        # FENIX_CUTCAL_GUARD_20261223: search only inside this printer's own
+        # window. The old floor of -11 drove a K2 (window -5.5..-9.5) into the
+        # end of the cutter travel and faulted X on tracking error.
+        probe_min_x = float(cfg["check_cut_pos_x_min"])
         sensor_seen = False
         warned_stall_without_sensor = False
         first_hit_x = None
@@ -110,8 +113,19 @@ class MotorCutCalibrationHelper:
 
                     move(CUT_CAL_PARK_FEED_F, x=CUT_CAL_PARK_X)
 
-                    if current_x <= (cfg["check_cut_pos_x_max"] + CUT_CAL_EPSILON):
-                        latch = self.replacement.consume_cut_position_latch()
+                    # FENIX_CUTCAL_GUARD_20261223: read the latch after every
+                    # probe. A stall above the window used to stay latched and
+                    # count as the first hit at the first probe inside it.
+                    latch = self.replacement.consume_cut_position_latch()
+                    logging.info(
+                        "cut calibration probe X=%.4f latched=%s sensor_seen=%s",
+                        current_x, latch["latched"], sensor_seen)
+                    if latch["latched"] and current_x > (
+                            cfg["check_cut_pos_x_max"] + CUT_CAL_EPSILON):
+                        self._respond(
+                            "Cut calibration warning: stall at X=%.4f is above the window (check_cut_pos_x_max=%.4f); ignored"
+                            % (current_x, cfg["check_cut_pos_x_max"]))
+                    elif current_x <= (cfg["check_cut_pos_x_max"] + CUT_CAL_EPSILON):
                         if latch["latched"]:
                             if (box.cut_sensor != "disabled" and not sensor_seen
                                     and not warned_stall_without_sensor):
@@ -136,8 +150,10 @@ class MotorCutCalibrationHelper:
 
                 if second_hit_x is None:
                     raise RuntimeError(
-                        "cut-position calibration failed before X reached %.4f"
-                        % (probe_min_x,))
+                        "cut-position calibration found %s inside the window %.4f..%.4f (cut sensor %s); X stopped at the window end"
+                        % ("one hit" if first_hit_x is not None else "no hits",
+                           cfg["check_cut_pos_x_max"], probe_min_x,
+                           "triggered" if sensor_seen else "never triggered"))
 
                 saved_cut_pos_x = float(second_hit_x) + float(self.replacement.cut_pos_offset)
 
