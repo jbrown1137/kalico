@@ -2422,8 +2422,13 @@ class MotorControlConfigModel:
         motor_axes = cls._parse_motor_axes(config)
         managed_axes = motor_axes + EXTRUDER_AXES
         stall_options = {f"motor_{axis}_stall" for axis in managed_axes}
+        # FENIX_STOCK_STALLPINS_20261223: a printer's config may name its stall
+        # pins exactly as its stock Creality motor_control.cfg did (plain K2:
+        # motor_x_stall PB11, motor_y_stall PB12). Unset = Kalico layout.
         pins = {
-            option: MotorPinConfig(raw=pin_desc, pin_desc=pin_desc)
+            option: MotorPinConfig(
+                raw=raw.get(option) or pin_desc,
+                pin_desc=raw.get(option) or pin_desc)
             for option, pin_desc in STALL_PIN_LAYOUT.items()
             if option in stall_options
         }
