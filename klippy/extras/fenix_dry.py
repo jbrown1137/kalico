@@ -177,7 +177,13 @@ class FenixDry:
             raise RuntimeError("box %d is not online" % addr)
         if mode == 0:
             temp, minutes = 0, 0
-        payload = (mode, side, temp, 0, (minutes >> 8) & 0xFF, minutes & 0xFF)
+        # FENIX_DRY_BINFIX_20261223 (VIKI): the CFS 2 frame is [bin][mode], not
+        # [mode][bin]. Proven on K2-1 with GET_DRY_MODE 0x19: our old order sent
+        # every command to bin 1 (left) - NUM=2 became "mode 2 on the left" and
+        # STOP (mode 0) became bin 0, which the box ignores. bin 1 = left (A/B),
+        # 2 = right (C/D); mode 0 off, 1 timed dry (counts down). Byte 3 = target
+        # humidity 20-60 % (0 -> box default 35 %).
+        payload = (side, mode, temp, 0, (minutes >> 8) & 0xFF, minutes & 0xFF)
         frame = drv._exchange(CMD_DRY, payload, 2.0)
         ok = bool(frame) and len(frame) >= 5 and frame[3] == 0x00 and frame[4] == CMD_DRY
         msg = "FENIX_DRY addr=%d num=%d mode=%d temp=%d time=%d -> %s (%s)" % (
