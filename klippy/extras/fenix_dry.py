@@ -106,6 +106,10 @@ class FenixDry:
                                     desc="CFS 2 dry-then-hold routine: "
                                          "ACTION=START|HOLD|STOP|STATUS [SIDE=1|2]")
         # FENIX_CFS_VERSION_20261221 (VIKI): read-only firmware/serial query.
+        # FENIX_DRY_RAW_20261223 (VIKI): diagnostics - send one raw CFS 2 frame
+        # (func + data bytes) and print the reply, to map the right chamber.
+        self.gcode.register_command('FENIX_DRY_RAW', self.cmd_dry_raw,
+                                    desc="FENIX_DRY_RAW ADDR=n CMD=0x18 DATA=01,00,55,00,00,3c")
         self.gcode.register_command('FENIX_CFS_VERSION', self.cmd_version,
                                     desc="Read CFS firmware version (0x14, 0xF0)")
         self.printer.register_event_handler('klippy:ready', self._on_ready)
@@ -335,6 +339,20 @@ class FenixDry:
             raise gcmd.error("FENIX_DRY: %s" % exc)
         if not ok:
             raise gcmd.error(msg)
+        gcmd.respond_info(msg)
+
+    def cmd_dry_raw(self, gcmd):
+        addr = self._addr_driver(gcmd)
+        cmd = int(gcmd.get('CMD', '0x19'), 0)
+        if cmd not in (0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e):
+            raise gcmd.error("FENIX_DRY_RAW: CMD must be 0x18-0x1e")
+        data = gcmd.get('DATA', '')
+        payload = tuple(int(x, 16) & 0xFF for x in data.split(',') if x.strip())
+        frame = self._driver(addr)._exchange(cmd, payload, 2.0)
+        msg = "FENIX_DRY_RAW addr=%d cmd=0x%02x data=%s -> %s" % (
+            addr, cmd, ",".join("%02x" % b for b in payload),
+            bytes(frame or b"").hex() or "no reply")
+        logging.info(msg)
         gcmd.respond_info(msg)
 
     def cmd_version(self, gcmd):
