@@ -39,6 +39,7 @@ import os
 import time
 
 CMD_DRY = 0x18
+CMD_GET_DRY = 0x19  # reply [bin][mode][temp][hum][min_hi][min_lo]
 STATE_LEN = 13
 PHASES = ("off", "dry", "hold", "boost", "fault")
 
@@ -285,9 +286,14 @@ class FenixDry:
             # its dryer off while ours still says on (PRO-3 12/22: fans off,
             # 43 C during HOLD 55). Fan off and 10 C under target on three
             # checks in a row -> send the command again now.
+            # FENIX_DRY_BINFIX_20261223: ask the box whether this bin is really
+            # drying (GET_DRY_MODE 0x19 -> [bin][mode]...). The fan flag reads
+            # True on cold bins, so the old fan test never fired on them.
             target = self._target(st['phase'])
-            fan_on = st_raw.get('fan_' + key)
-            if not fan_on and st_raw['temp_' + key] < target - 10:
+            box_mode = self._box_mode(side)
+            off_in_box = (box_mode == 0)
+            cold = st_raw['temp_' + key] < target - 10
+            if off_in_box or (cold and box_mode is None):
                 st['cold_checks'] = st.get('cold_checks', 0) + 1
             else:
                 st['cold_checks'] = 0
@@ -298,6 +304,19 @@ class FenixDry:
                 st['sent_at'] = 0.
                 st['sent'] = None
             self._apply(side)
+
+    def _box_mode(self, side):
+        """The bin's dry mode as the CFS 2 reports it (0 = off), or None."""
+        try:
+            drv = self._driver(self.addr)
+            if drv is None:
+                return None
+            frame = drv._exchange(CMD_GET_DRY, (side,), 2.0)
+            if frame and len(frame) >= 7 and frame[4] == CMD_GET_DRY and frame[5] == side:
+                return frame[6]
+        except Exception:
+            logging.exception("fenix_dry: GET_DRY_MODE failed")
+        return None
 
     def _target(self, phase):
         return self.dry_temp if phase in ('dry', 'boost') else self.hold_temp
@@ -422,18 +441,23 @@ class FenixDry:
         if action in ('START', 'HOLD', 'STOP'):
             for s in sides:
                 self._side(s)['error'] = None
+        # FENIX_DRY_BINFIX_20261223: a START/HOLD always reaches the box (the old
+        # code skipped it when it believed the same temperature was already sent).
         if action == 'START':
             for s in sides:
                 self._side(s)['manual_off'] = False
+                self._side(s)['sent'] = None
                 self._set_phase(s, 'dry', "START")
                 self._apply(s)
         elif action == 'HOLD':
             for s in sides:
+                self._side(s)['sent'] = None
                 self._set_phase(s, 'hold', "HOLD")
                 self._apply(s)
         elif action == 'STOP':
             for s in sides:
                 self._side(s)['manual_off'] = True
+                self._side(s)['sent'] = None
                 self._set_phase(s, 'off', "STOP")
                 self._save_state()
                 ok, msg = self._send(self.addr, s, 0, 0, 0)
